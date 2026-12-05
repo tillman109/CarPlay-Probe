@@ -6,17 +6,23 @@
 #import <objc/runtime.h>
 #import <stdint.h>
 #import <unistd.h>
-#import "RendererSignals.h"
+#import "RendererTelemetry.h"
 
 #define MAX_NODES 240u
 #define MAX_DEPTH 14u
 #define MAX_EVENTS 600u
 #define MAX_TICKS 1200u
-#define FILE_NAME @"carplay_renderer_probe_v5.log"
+#define FILE_NAME @"carplay_renderer_probe_v7.log"
 
 static NSString *gPath;
 static NSTimer *gTimer;
 static NSString *gPreviousSignature;
+static uint64_t gPreviousTree;
+static NSUInteger gPreviousStyle;
+static BOOL gHavePrevious;
+static CPRStateChannel gSampleChannel, gPathChannel;
+static uint32_t gSampleSequence, gPathSequence;
+static BOOL gSampleFailureReported, gPathFailureReported;
 static NSUInteger gEvents, gTicks;
 static BOOL gWriting, gReportedLimit;
 static double gLastChanged;
@@ -127,7 +133,8 @@ static BOOL Interesting(NSString *name) {
 }
 
 static void Walk(UIView *v, NSUInteger depth, NSUInteger *nodes, NSUInteger *hidden,
-                 NSMutableString *shape, NSMutableDictionary<NSString *,NSNumber *> *counts,
+                 NSMutableString *shape, NSMutableString *tree,
+                 NSMutableDictionary<NSString *,NSNumber *> *counts,
                  NSMutableArray<NSString *> *geometry) {
     if (!v || *nodes >= MAX_NODES || depth > MAX_DEPTH) return;
     (*nodes)++;
@@ -139,13 +146,14 @@ static void Walk(UIView *v, NSUInteger depth, NSUInteger *nodes, NSUInteger *hid
     NSString *meta = [NSString stringWithFormat:@"%@:%@,h=%d,a=%.1f,r=%.0f",
         name, rect, v.hidden, v.alpha, v.layer.cornerRadius];
     [shape appendFormat:@"%lu/%@;", (unsigned long)depth, meta];
+    [tree appendFormat:@"%lu/%@;", (unsigned long)depth, name];
     if (!v.hidden && geometry.count < 20 && Interesting(name))
         [geometry addObject:meta];
     // Avoid invisible subtrees; the hidden root is still counted and identified.
     if (v.hidden) return;
     for (UIView *child in v.subviews) {
         if (*nodes >= MAX_NODES) break;
-        Walk(child,depth+1,nodes,hidden,shape,counts,geometry);
+        Walk(child,depth+1,nodes,hidden,shape,tree,counts,geometry);
     }
 }
 
@@ -167,32 +175,99 @@ static NSArray<UIWindow *> *HostWindows(void) {
     return windows;
 }
 
+// Publish only numeric structural metadata, once per sampled change.
+static void CPRPublishSample(uint64_t meta,uint64_t window,uint64_t signature,uint64_t tree) {
+    if (gSampleFailureReported) return;
+    uint64_t seq = CPRPublicationID(++gSampleSequence);
+    BOOL ok = CPRPrepare(&gSampleChannel,NO)
+        && CPRSet(&gSampleChannel,CPR_SEQ,seq|1u)
+        && CPRSet(&gSampleChannel,CPR_META,meta)
+        && CPRSet(&gSampleChannel,CPR_WINDOW,window)
+        && CPRSet(&gSampleChannel,CPR_SIGNATURE,signature)
+        && CPRSet(&gSampleChannel,CPR_STRUCTURE,tree)
+        && CPRSet(&gSampleChannel,CPR_SEQ,seq);
+    if (ok) CPRPost(CPR_SAMPLE_READY);
+    else {
+        gSampleFailureReported = YES;
+        Write(@"TELEMETRY_ERROR",[NSString stringWithFormat:@"sample status=%u",gSampleChannel.status]);
+        CPRPost(CPR_SAMPLE_FAILED);
+    }
+}
+
+// Publish the observer's own log filename only after a successful save.
+// Path transfer is bounded, occurs only on query/launch, and never writes
+// outside the host's normal sandbox.
+static void CPRPublishPath(void) {
+    if (!gPath.length || gPathFailureReported) return;
+    NSData *data = [gPath dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data.length || data.length > CPR_PATH_WORDS*sizeof(uint64_t)) {
+        gPathFailureReported = YES;
+        CPRPost(CPR_PATH_FAILED);
+        return;
+    }
+    uint64_t seq=CPRPublicationID(++gPathSequence);
+    BOOL ok = CPRPrepare(&gPathChannel,YES)
+           && CPRSet(&gPathChannel,CPR_PATH_SEQ,seq|1u)
+           && CPRSet(&gPathChannel,CPR_PATH_LENGTH,data.length);
+    const uint8_t *bytes=(const uint8_t *)data.bytes;
+    for (size_t i=0; ok && i*8<data.length; ++i) {
+        uint64_t word=0;
+        size_t n=MIN((size_t)8,data.length-i*8);
+        for (size_t j=0; j<n; ++j) word|=((uint64_t)bytes[i*8+j]<<(j*8));
+        ok=CPRSet(&gPathChannel,CPR_PATH_FIRST_WORD+i,word);
+    }
+    if (ok) ok=CPRSet(&gPathChannel,CPR_PATH_SEQ,seq);
+    if (ok) CPRPost(CPR_PATH_READY);
+    else {
+        gPathFailureReported=YES;
+        Write(@"TELEMETRY_ERROR",[NSString stringWithFormat:@"path status=%u",gPathChannel.status]);
+        CPRPost(CPR_PATH_FAILED);
+    }
+}
+
 static void Snapshot(NSString *reason, BOOL force) {
     if (![NSThread isMainThread] || gWriting || gEvents >= MAX_EVENTS) return;
     @try {
         CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
         NSArray<UIWindow *> *windows = HostWindows();
         NSMutableString *shape = [NSMutableString string];
+        NSMutableString *tree = [NSMutableString string];
         NSMutableDictionary<NSString *,NSNumber *> *counts = [NSMutableDictionary dictionary];
         NSMutableArray<NSString *> *geometry = [NSMutableArray array];
         NSMutableArray<NSString *> *roots = [NSMutableArray array];
-        NSUInteger nodes = 0, hidden = 0, visible = 0;
+        NSUInteger nodes = 0, hidden = 0, visible = 0, styleCode = 0;
+        uint64_t firstWidth=0, firstHeight=0;
         for (UIWindow *w in windows) {
             if (w.hidden || w.alpha < 0.01 || visible >= 8) continue;
             visible++;
             UIViewController *vc = w.rootViewController;
             NSString *root = vc ? NSStringFromClass(vc.class) : @"none";
-            NSString *style = CPRendererDescribeStyle(w.traitCollection.userInterfaceStyle);
+            UIUserInterfaceStyle uiStyle=w.traitCollection.userInterfaceStyle;
+            NSUInteger currentStyle=uiStyle==UIUserInterfaceStyleLight ? 1 :
+                                    uiStyle==UIUserInterfaceStyleDark ? 2 : 0;
+            if (visible==1) {
+                styleCode=currentStyle;
+                firstWidth=(uint64_t)MAX(0,MIN(65535,w.bounds.size.width));
+                firstHeight=(uint64_t)MAX(0,MIN(65535,w.bounds.size.height));
+            } else if (styleCode!=currentStyle) styleCode=3;
+            NSString *style = CPRendererDescribeStyle(uiStyle);
             [roots addObject:[NSString stringWithFormat:@"%@:%@:%@",
                 root, CPRendererDescribeRect(w.bounds), style]];
             [shape appendFormat:@"window=%@/%@/%@;",root,CPRendererDescribeRect(w.bounds),style];
-            Walk(w,0,&nodes,&hidden,shape,counts,geometry);
+            [tree appendFormat:@"window=%@;",root];
+            Walk(w,0,&nodes,&hidden,shape,tree,counts,geometry);
         }
         uint64_t hash = SignatureHash(shape);
+        uint64_t treeHash=SignatureHash(tree);
         NSString *signature = [NSString stringWithFormat:@"%016llx",(unsigned long long)hash];
         BOOL changed = ![gPreviousSignature isEqualToString:signature];
         if (!changed && !force) return;
+        BOOL treeChanged=!gHavePrevious || gPreviousTree!=treeHash;
+        BOOL styleChanged=!gHavePrevious || gPreviousStyle!=styleCode;
         gPreviousSignature = signature;
+        gPreviousTree=treeHash;
+        gPreviousStyle=styleCode;
+        gHavePrevious=YES;
         NSArray<NSString *> *names = [[counts allKeys] sortedArrayUsingComparator:
             ^NSComparisonResult(NSString *a, NSString *b) {
                 NSComparisonResult cmp = [counts[b] compare:counts[a]];
@@ -211,6 +286,10 @@ static void Snapshot(NSString *reason, BOOL force) {
             [roots componentsJoinedByString:@";"],[top componentsJoinedByString:@","],
             [geometry componentsJoinedByString:@";"]];
         BOOL ok = Write(@"RENDER",detail);
+        uint64_t meta=CPRPackMeta(windows.count,visible,nodes,hidden,
+            (uint64_t)MAX(0,MIN(4095,elapsed*100.0)),styleCode,force,
+            nodes>=MAX_NODES,treeChanged,styleChanged,changed,ok);
+        CPRPublishSample(meta,CPRPackWindow(firstWidth,firstHeight),hash,treeHash);
         if (force || !ok) WriteStatus(ok);
         if (changed) {
             double now = [NSDate timeIntervalSinceReferenceDate];
@@ -246,6 +325,7 @@ static void Requested(CFNotificationCenterRef center, void *observer, CFStringRe
         WriteStatus(Write(@"REQUEST",legacy ? @"source=CarPlay26-capture" : @"source=Spotify-probe"));
         StartTimer();
         Snapshot(@"request",YES);
+        CPRPublishPath();
     });
 }
 
@@ -261,9 +341,10 @@ __attribute__((constructor)) static void RendererStart(void) {
                                          CFNotificationSuspensionBehaviorDeliverImmediately);
         dispatch_async(dispatch_get_main_queue(), ^{
             CPRPost(CPR_LOADED);
-            WriteStatus(Write(@"LOADED",@"version=0.0.6 diagnostic-only=1 process=CarPlayTemplateUIHost"));
+            WriteStatus(Write(@"LOADED",@"version=0.0.7 diagnostic-only=1 process=CarPlayTemplateUIHost"));
             StartTimer();
             Snapshot(@"launch",YES);
+            CPRPublishPath();
         });
     }
 }

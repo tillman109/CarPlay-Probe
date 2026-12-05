@@ -1,7 +1,7 @@
-// SpotifyCarPlayProbe 0.0.6 — diagnostic-only, iOS 16+.
+// SpotifyCarPlayProbe 0.0.7 — diagnostic-only, iOS 16+.
 // All original availability answers, template arguments and completion handlers
 // are preserved. No feature flags, layouts, vehicle limits or OS versions change.
-// New log: <Spotify data container>/tmp/carplay_probe_v5.log
+// New log: <Spotify data container>/tmp/carplay_probe_v7.log
 #import <UIKit/UIKit.h>
 #import <CarPlay/CarPlay.h>
 #import <dlfcn.h>
@@ -14,7 +14,7 @@
 #import <pthread.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
-#import "RendererSignals.h"
+#import "RendererTelemetry.h"
 #if __has_include(<ptrauth.h>)
 #import <ptrauth.h>
 #endif
@@ -24,7 +24,7 @@
 typedef void (^ProbeCompletion)(BOOL, NSError *);
 
 #define IOS_PLATFORM 2u
-#define PROBE_VERSION @"0.0.6"
+#define PROBE_VERSION @"0.0.7"
 #define MAX_UNIQUE_GATES 1500u
 #define MAX_LOG_EVENTS 2500u
 
@@ -132,7 +132,7 @@ static void LogAt(uint32_t state, NSString *fmt, ...) {
             (unsigned long long)tid, msg];
         // Do not allow diagnostic file errors to disrupt Spotify.
         @synchronized (gLogLock) {
-            NSLog(@"[CPProbeV5] %@", line);
+            NSLog(@"[CPProbeV7] %@", line);
             NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:gLogPath];
             if (!fh) {
                 [line writeToFile:gLogPath atomically:NO encoding:NSUTF8StringEncoding error:NULL];
@@ -522,13 +522,90 @@ static void ReportCarPlayClasses(uint32_t state) {
     }
 }
 
+// Read the compact diagnostic sample without touching the renderer's files.
+static CPRStateChannel gReadSampleChannel,gReadPathChannel;
+static uint64_t gLastSampleSequence,gLastPathSequence;
+static BOOL gSampleReadFailureLogged,gPathReadFailureLogged;
+
+static void ReadRendererSample(void) {
+    @synchronized (gLogLock) {
+        uint64_t first=0,last=0,meta=0,window=0,signature=0,tree=0;
+        BOOL ok=CPRPrepare(&gReadSampleChannel,NO)
+            && CPRGet(&gReadSampleChannel,CPR_SEQ,&first)
+            && CPRGet(&gReadSampleChannel,CPR_META,&meta)
+            && CPRGet(&gReadSampleChannel,CPR_WINDOW,&window)
+            && CPRGet(&gReadSampleChannel,CPR_SIGNATURE,&signature)
+            && CPRGet(&gReadSampleChannel,CPR_STRUCTURE,&tree)
+            && CPRGet(&gReadSampleChannel,CPR_SEQ,&last);
+        if (!ok) {
+            if (!gSampleReadFailureLogged) {
+                gSampleReadFailureLogged=YES;
+                LogAt(State(),@"RENDERER_TELEMETRY read-failed status=%u",gReadSampleChannel.status);
+            }
+            return;
+        }
+        if (!first || (first&1u) || first!=last || first==gLastSampleSequence) return;
+        gLastSampleSequence=first;
+        LogAt(State(),@"RENDERER_SAMPLE host_pid=%u sample=%u windows=%u visible=%u views=%u hidden=%u walk_ms=%.2f style=%@ forced=%u truncated=%u tree_changed=%u style_changed=%u layout_changed=%u saved=%u window=%ux%u signature=%016llx tree=%016llx",
+            (unsigned)(first>>32),(unsigned)((first&UINT32_MAX)>>1),
+            (unsigned)(meta&63u),(unsigned)((meta>>6)&15u),
+            (unsigned)((meta>>10)&255u),(unsigned)((meta>>18)&255u),
+            (double)((meta>>26)&4095u)/100.0,CPRStyleName((meta>>38)&3u),
+            (unsigned)((meta>>40)&1u),(unsigned)((meta>>41)&1u),
+            (unsigned)((meta>>42)&1u),(unsigned)((meta>>43)&1u),
+            (unsigned)((meta>>44)&1u),(unsigned)((meta>>45)&1u),
+            (unsigned)(window&65535u),(unsigned)((window>>16)&65535u),
+            (unsigned long long)signature,(unsigned long long)tree);
+    }
+}
+
+static void ReadRendererPath(void) {
+    @synchronized (gLogLock) {
+        uint64_t first=0,last=0,length=0;
+        BOOL ok=CPRPrepare(&gReadPathChannel,YES)
+            && CPRGet(&gReadPathChannel,CPR_PATH_SEQ,&first)
+            && CPRGet(&gReadPathChannel,CPR_PATH_LENGTH,&length);
+        if (ok && (!first || (first&1u) || first==gLastPathSequence)) return;
+        uint8_t buffer[CPR_PATH_WORDS*8]={0};
+        if (ok && length>0 && length<=sizeof buffer) {
+            for (size_t i=0; ok && i*8<length; ++i) {
+                uint64_t word=0;
+                ok=CPRGet(&gReadPathChannel,CPR_PATH_FIRST_WORD+i,&word);
+                for (size_t j=0; ok && j<8 && i*8+j<length; ++j)
+                    buffer[i*8+j]=(uint8_t)(word>>(j*8));
+            }
+            ok=ok && CPRGet(&gReadPathChannel,CPR_PATH_SEQ,&last);
+        } else ok=NO;
+        if (!ok) {
+            if (!gPathReadFailureLogged) {
+                gPathReadFailureLogged=YES;
+                LogAt(State(),@"RENDERER_PATH read-failed status=%u",gReadPathChannel.status);
+            }
+            return;
+        }
+        if (first!=last || (last&1u)) return;
+        NSString *path=[[NSString alloc] initWithBytes:buffer length:(NSUInteger)length
+                                             encoding:NSUTF8StringEncoding];
+        if (path.length && [path hasPrefix:@"/"] &&
+            [path.lastPathComponent isEqualToString:@"carplay_renderer_probe_v7.log"] &&
+            [path rangeOfCharacterFromSet:[NSCharacterSet controlCharacterSet]].location==NSNotFound) {
+            gLastPathSequence=first;
+            LogAt(State(),@"RENDERER_PATH %@",path);
+        }
+    }
+}
+
 // Receive only fixed, non-content status notifications from the renderer.
 // This is a fallback channel if its own cache file cannot be read by NewTerm.
 static void RendererSignal(CFNotificationCenterRef center, void *observer,
                            CFStringRef name, const void *object, CFDictionaryRef info) {
     if (!name) return;
+    if (CFEqual(name,CPR_SAMPLE_READY)) { ReadRendererSample(); return; }
+    if (CFEqual(name,CPR_PATH_READY)) { ReadRendererPath(); return; }
     NSString *kind = nil;
-    if (CFEqual(name,CPR_LOADED)) kind=@"renderer-loaded";
+    if (CFEqual(name,CPR_SAMPLE_FAILED)) kind=@"renderer-sample-publish-failed";
+    else if (CFEqual(name,CPR_PATH_FAILED)) kind=@"renderer-path-publish-failed";
+    else if (CFEqual(name,CPR_LOADED)) kind=@"renderer-loaded";
     else if (CFEqual(name,CPR_REQUEST)) kind=@"renderer-request-received";
     else if (CFEqual(name,CPR_SAVED)) kind=@"renderer-report-saved";
     else if (CFEqual(name,CPR_FAILED)) kind=@"renderer-report-failed";
@@ -541,7 +618,8 @@ static void RendererSignal(CFNotificationCenterRef center, void *observer,
 static void RegisterRendererSignals(void) {
     CFNotificationCenterRef center = CFNotificationCenterGetDarwinNotifyCenter();
     CFStringRef names[] = {CPR_LOADED, CPR_REQUEST, CPR_SAVED, CPR_FAILED,
-                            CPR_CHANGED, CP26_CAPTURE, CP26_CAPTURE_RETRY, CP26_SAVED};
+                            CPR_CHANGED, CP26_CAPTURE, CP26_CAPTURE_RETRY, CP26_SAVED,
+                            CPR_SAMPLE_READY, CPR_SAMPLE_FAILED, CPR_PATH_READY, CPR_PATH_FAILED};
     for (size_t i=0; i<sizeof names/sizeof *names; ++i)
         CFNotificationCenterAddObserver(center,NULL,RendererSignal,names[i],NULL,
                                          CFNotificationSuspensionBehaviorDeliverImmediately);
@@ -554,7 +632,7 @@ static void RegisterRendererSignals(void) {
         gTemplateIDs = [[NSMapTable alloc]
             initWithKeyOptions:NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality
             valueOptions:NSPointerFunctionsStrongMemory capacity:32];
-        gLogPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"carplay_probe_v5.log"];
+        gLogPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"carplay_probe_v7.log"];
         %init;
         RegisterRendererSignals();
         void *sym = dlsym(RTLD_DEFAULT, "_availability_version_check");

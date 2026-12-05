@@ -1,4 +1,4 @@
-# SpotifyCarPlayProbe v0.0.6 (RootHide)
+# SpotifyCarPlayProbe v0.0.7 (RootHide)
 
 Diagnostic-only version of the Spotify CarPlay probe. It preserves Spotify's actual
 OS availability results and every original CarPlay template call/argument. It does
@@ -11,16 +11,16 @@ Theos and builds with `THEOS_PACKAGE_SCHEME = roothide`. It verifies that the
 package architecture is `iphoneos-arm64e` before upload. Both arm64 and arm64e
 Mach-O slices are retained. No separate RootHide conversion is intended.
 
-v0.0.6 keeps the v0.0.3 native RootHide build and adds passive call-stack
+The probe retains the native RootHide build and passive call-stack
 correlation for template requests/updates, OS thread IDs, legacy row counts and
 a runtime API availability matrix. All original app decisions are preserved.
-v0.0.6 fixes the SDK name conflicts in the renderer helper functions. The v5 log names are unchanged. It also packages a separately
+v0.0.7 adds compact renderer telemetry and the renderer report save path to the Spotify log. It retains the separately
 filtered renderer observer for CarPlayTemplateUIHost. No changes to CarPlay26
 itself are required. The companion observer does not hook or modify UIKit.
 It automatically records only structural geometry and coarse layout/appearance
 changes. It uses the host's own cache/temporary paths and publishes fixed status
-signals to the Spotify-side log; this is a diagnostic fallback, not a sandbox
-bypass. Cross-process notifications are best effort and do not carry content.
+signals and bounded structural measurements to the Spotify-side log; this is a diagnostic fallback, not a sandbox
+bypass. Cross-process notifications are best effort and do not carry user content.
 
 ## Test (parked or with WinPlay)
 
@@ -36,11 +36,11 @@ bypass. Cross-process notifications are best effort and do not carry content.
 6. Retrieve the new logs (the earlier logs are untouched):
 
    ```sh
-   find /var/mobile -type f \( -name carplay_probe_v5.log -o -name carplay_renderer_probe_v5.log \) -print -exec cat {} \; 2>/dev/null
+   find /var/mobile/Containers/Data/Application -name carplay_probe_v7.log -print -exec cat {} \;
    ```
 
-   If the renderer file is not visible, the Spotify-side RENDERER_SIGNAL events may still provide status without a root password.
-   Share the new v5 output. Repeat on the actual vehicle while parked if WinPlay
+   Look for RENDERER_SAMPLE, RENDERER_PATH and RENDERER_SIGNAL in the Spotify log. The separate renderer report is optional; it may be inaccessible from NewTerm.
+   Share the new v7 output. Repeat on the actual vehicle while parked if WinPlay
    behaves differently.
 
 ## Log format
@@ -68,7 +68,7 @@ bypass. Cross-process notifications are best effort and do not carry content.
 - Log volume is bounded per process. A gate or event cap emits a limit marker.
 
 The probe will not establish that any specific failed gate causes layout selection
-without further evidence. The 0.0.6 source has not been built on an iOS SDK or tested
+without further evidence. The 0.0.7 source has not been built on an iOS SDK or tested
 on a device in the assistant environment.
 
 ## Renderer log
@@ -85,3 +85,14 @@ on a device in the assistant environment.
   A missing notification is not proof a report was not written.
 - No arbitrary labels, artwork bytes, search terms, media titles or user content
   are collected. No root access is needed to read the Spotify log.
+
+## v0.0.7 local telemetry
+
+The renderer publishes a bounded numeric sample (change flags, structural and
+layout hashes, window size, counts, appearance and observation time) using
+Darwin Notify state. The Spotify process checks sequence stability and logs
+RENDERER_SAMPLE. Explicit requests additionally publish the path of the renderer
+observer's own report as RENDERER_PATH. If Notify rejects a state write/read,
+the status is logged; existing status notifications still work independently.
+This does not attempt to change filesystem permissions or access another sandbox.
+The detailed renderer report remains local to the host, if accessible by path.

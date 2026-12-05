@@ -1,7 +1,7 @@
 Package: com.example.spotifycarplayprobe
 Name: SpotifyCarPlayProbe
 Depends: mobilesubstrate
-Version: 0.0.6
+Version: 0.0.7
 Architecture: iphoneos-arm64e
 Description: Read-only Spotify CarPlay availability, template and renderer diagnostics
 Maintainer: you
