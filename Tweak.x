@@ -1,4 +1,4 @@
-// SpotifyCarPlayProbe 0.0.2 — diagnostic-only, iOS 16+.
+// SpotifyCarPlayProbe 0.0.3 — diagnostic-only, iOS 16+.
 // All original availability answers, template arguments and completion handlers
 // are preserved. No feature flags, layouts, vehicle limits or OS versions change.
 // New log: <Spotify data container>/tmp/carplay_probe_v2.log
@@ -15,8 +15,12 @@
 #import <ptrauth.h>
 #endif
 
+// Logos emits forward declarations for all hooks before their implementations.
+// Define the block type up front so it is in scope for those declarations.
+typedef void (^ProbeCompletion)(BOOL, NSError *);
+
 #define IOS_PLATFORM 2u
-#define PROBE_VERSION @"0.0.2"
+#define PROBE_VERSION @"0.0.3"
 #define MAX_UNIQUE_GATES 1500u
 #define MAX_LOG_EVENTS 2500u
 
@@ -396,8 +400,6 @@ static void SnapshotVisible(void) {
         tDiagnostic = NO;
     }
 }
-
-typedef void (^ProbeCompletion)(BOOL, NSError *);
 
 %hook CPInterfaceController
 - (void)setRootTemplate:(CPTemplate *)rootTemplate animated:(BOOL)animated

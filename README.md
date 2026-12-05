@@ -1,4 +1,4 @@
-# SpotifyCarPlayProbe v0.0.2
+# SpotifyCarPlayProbe v0.0.3 (RootHide)
 
 Diagnostic-only version of the Spotify CarPlay probe. It preserves Spotify's actual
 OS availability results and every original CarPlay template call/argument. It does
@@ -6,10 +6,14 @@ not change the interface, OS version, motion restrictions, or feature flags.
 
 ## Build
 
-Use the existing Theos rootless workflow (GitHub Actions > Build tweak). The workflow
-no longer presents a spoof option. If your existing v0.0.1 install required RootHide
-conversion, use the same working conversion or your existing native RootHide Theos
-toolchain. No change to the Spotify bundle filter or target architecture.
+Use GitHub Actions > Build tweak. The workflow now clones the RootHide fork of
+Theos and builds with `THEOS_PACKAGE_SCHEME = roothide`. It verifies that the
+package architecture is `iphoneos-arm64e` before upload. Both arm64 and arm64e
+Mach-O slices are retained. No separate RootHide conversion is intended.
+
+v0.0.3 also moves the completion-block typedef ahead of Logos' generated hook
+declarations, fixing the v0.0.2 compilation error. No diagnostic behavior or
+log filename was changed.
 
 ## Test (parked or with WinPlay)
 
@@ -52,5 +56,5 @@ toolchain. No change to the Spotify bundle filter or target architecture.
 - Log volume is bounded per process. A gate or event cap emits a limit marker.
 
 The probe will not establish that any specific failed gate causes layout selection
-without further evidence. The 0.0.2 source has not been built on an iOS SDK or tested
+without further evidence. The 0.0.3 source has not been built on an iOS SDK or tested
 on a device in the assistant environment.

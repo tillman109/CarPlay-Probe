@@ -1,7 +1,7 @@
-# Needs a recent Theos with rootless support (Dopamine = rootless).
+# Build using the RootHide fork of Theos for Dopamine RootHide.
 TARGET := iphone:clang:latest:15.0
 ARCHS = arm64 arm64e
-THEOS_PACKAGE_SCHEME = rootless
+THEOS_PACKAGE_SCHEME = roothide
 INSTALL_TARGET_PROCESSES = Spotify
 
 include $(THEOS)/makefiles/common.mk

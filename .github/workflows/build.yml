@@ -17,17 +17,31 @@ jobs:
       - name: Install build tools
         run: brew install ldid dpkg make xz
 
-      - name: Install Theos
+      - name: Install RootHide Theos
         run: |
-          git clone --recursive --depth=1 --shallow-submodules https://github.com/theos/theos.git "$HOME/theos"
+          git clone --recursive --depth=1 --shallow-submodules https://github.com/roothide/theos.git "$HOME/theos"
           echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
 
-      - name: Build rootless .deb
+      - name: Build native RootHide .deb
         run: gmake clean package FINALPACKAGE=1
+
+      - name: Verify RootHide package architecture
+        run: |
+          shopt -s nullglob
+          packages=(packages/*.deb)
+          if [ "${#packages[@]}" -eq 0 ]; then
+            echo "No package produced"
+            exit 1
+          fi
+          for deb in "${packages[@]}"; do
+            arch="$(dpkg-deb -f "$deb" Architecture)"
+            echo "$deb: $arch"
+            test "$arch" = iphoneos-arm64e
+          done
 
       - name: Upload package
         uses: actions/upload-artifact@v4
         with:
-          name: SpotifyCarPlayProbe-deb
+          name: SpotifyCarPlayProbe-RootHide-deb
           path: packages/*.deb
           if-no-files-found: error
