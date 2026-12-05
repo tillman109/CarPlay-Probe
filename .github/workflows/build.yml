@@ -37,6 +37,11 @@ jobs:
             arch="$(dpkg-deb -f "$deb" Architecture)"
             echo "$deb: $arch"
             test "$arch" = iphoneos-arm64e
+            contents="$(dpkg-deb -c "$deb")"
+            for module in SpotifyCarPlayProbe SpotifyCarPlayRendererProbe; do
+              printf '%s\n' "$contents" | grep -F "$module.dylib" >/dev/null
+              printf '%s\n' "$contents" | grep -F "$module.plist" >/dev/null
+            done
           done
 
       - name: Upload package

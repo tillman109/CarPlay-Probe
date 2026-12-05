@@ -1,7 +1,7 @@
-// SpotifyCarPlayProbe 0.0.4 — diagnostic-only, iOS 16+.
+// SpotifyCarPlayProbe 0.0.5 — diagnostic-only, iOS 16+.
 // All original availability answers, template arguments and completion handlers
 // are preserved. No feature flags, layouts, vehicle limits or OS versions change.
-// New log: <Spotify data container>/tmp/carplay_probe_v4.log
+// New log: <Spotify data container>/tmp/carplay_probe_v5.log
 #import <UIKit/UIKit.h>
 #import <CarPlay/CarPlay.h>
 #import <dlfcn.h>
@@ -14,6 +14,7 @@
 #import <pthread.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import "RendererSignals.h"
 #if __has_include(<ptrauth.h>)
 #import <ptrauth.h>
 #endif
@@ -23,7 +24,7 @@
 typedef void (^ProbeCompletion)(BOOL, NSError *);
 
 #define IOS_PLATFORM 2u
-#define PROBE_VERSION @"0.0.4"
+#define PROBE_VERSION @"0.0.5"
 #define MAX_UNIQUE_GATES 1500u
 #define MAX_LOG_EVENTS 2500u
 
@@ -131,7 +132,7 @@ static void LogAt(uint32_t state, NSString *fmt, ...) {
             (unsigned long long)tid, msg];
         // Do not allow diagnostic file errors to disrupt Spotify.
         @synchronized (gLogLock) {
-            NSLog(@"[CPProbeV4] %@", line);
+            NSLog(@"[CPProbeV5] %@", line);
             NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:gLogPath];
             if (!fh) {
                 [line writeToFile:gLogPath atomically:NO encoding:NSUTF8StringEncoding error:NULL];
@@ -521,6 +522,31 @@ static void ReportCarPlayClasses(uint32_t state) {
     }
 }
 
+// Receive only fixed, non-content status notifications from the renderer.
+// This is a fallback channel if its own cache file cannot be read by NewTerm.
+static void RendererSignal(CFNotificationCenterRef center, void *observer,
+                           CFStringRef name, const void *object, CFDictionaryRef info) {
+    if (!name) return;
+    NSString *kind = nil;
+    if (CFEqual(name,CPR_LOADED)) kind=@"renderer-loaded";
+    else if (CFEqual(name,CPR_REQUEST)) kind=@"renderer-request-received";
+    else if (CFEqual(name,CPR_SAVED)) kind=@"renderer-report-saved";
+    else if (CFEqual(name,CPR_FAILED)) kind=@"renderer-report-failed";
+    else if (CFEqual(name,CPR_CHANGED)) kind=@"renderer-layout-changed";
+    else if (CFEqual(name,CP26_CAPTURE) || CFEqual(name,CP26_CAPTURE_RETRY)) kind=@"carplay26-capture-requested";
+    else if (CFEqual(name,CP26_SAVED)) kind=@"carplay26-capture-saved";
+    if (kind) LogAt(State(), @"RENDERER_SIGNAL %@",kind);
+}
+
+static void RegisterRendererSignals(void) {
+    CFNotificationCenterRef center = CFNotificationCenterGetDarwinNotifyCenter();
+    CFStringRef names[] = {CPR_LOADED, CPR_REQUEST, CPR_SAVED, CPR_FAILED,
+                            CPR_CHANGED, CP26_CAPTURE, CP26_CAPTURE_RETRY, CP26_SAVED};
+    for (size_t i=0; i<sizeof names/sizeof *names; ++i)
+        CFNotificationCenterAddObserver(center,NULL,RendererSignal,names[i],NULL,
+                                         CFNotificationSuspensionBehaviorDeliverImmediately);
+}
+
 %ctor {
     @autoreleasepool {
         gSeen = [NSMutableSet set];
@@ -528,8 +554,9 @@ static void ReportCarPlayClasses(uint32_t state) {
         gTemplateIDs = [[NSMapTable alloc]
             initWithKeyOptions:NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality
             valueOptions:NSPointerFunctionsStrongMemory capacity:32];
-        gLogPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"carplay_probe_v4.log"];
+        gLogPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"carplay_probe_v5.log"];
         %init;
+        RegisterRendererSignals();
         void *sym = dlsym(RTLD_DEFAULT, "_availability_version_check");
         if (sym) MSHookFunction(sym, (void *)hook_avc, (void **)&orig_avc);
         tDiagnostic = YES;
@@ -538,6 +565,7 @@ static void ReportCarPlayClasses(uint32_t state) {
             [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
             [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"]);
         tDiagnostic = NO;
+        CPRPost(CPR_QUERY);
 
         NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
         Class cpScene = NSClassFromString(@"CPTemplateApplicationScene");
@@ -551,6 +579,7 @@ static void ReportCarPlayClasses(uint32_t state) {
             @try {
                 LogAt(next, @"SCENE WILL CONNECT");
                 ReportCarPlayClasses(next);
+                CPRPost(CPR_QUERY);
                 CPInterfaceController *controller = ((CPTemplateApplicationScene *)n.object).interfaceController;
                 if (controller) gController = controller;
                 gLastVisible = nil;

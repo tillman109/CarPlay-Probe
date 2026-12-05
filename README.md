@@ -1,4 +1,4 @@
-# SpotifyCarPlayProbe v0.0.4 (RootHide)
+# SpotifyCarPlayProbe v0.0.5 (RootHide)
 
 Diagnostic-only version of the Spotify CarPlay probe. It preserves Spotify's actual
 OS availability results and every original CarPlay template call/argument. It does
@@ -11,29 +11,36 @@ Theos and builds with `THEOS_PACKAGE_SCHEME = roothide`. It verifies that the
 package architecture is `iphoneos-arm64e` before upload. Both arm64 and arm64e
 Mach-O slices are retained. No separate RootHide conversion is intended.
 
-v0.0.4 keeps the v0.0.3 native RootHide build and adds passive call-stack
+v0.0.5 keeps the v0.0.3 native RootHide build and adds passive call-stack
 correlation for template requests/updates, OS thread IDs, legacy row counts and
 a runtime API availability matrix. All original app decisions are preserved.
-The new log is separate from the previous baseline.
+The new log is separate from the previous baseline. It also packages a separately
+filtered renderer observer for CarPlayTemplateUIHost. No changes to CarPlay26
+itself are required. The companion observer does not hook or modify UIKit.
+It automatically records only structural geometry and coarse layout/appearance
+changes. It uses the host's own cache/temporary paths and publishes fixed status
+signals to the Spotify-side log; this is a diagnostic fallback, not a sandbox
+bypass. Cross-process notifications are best effort and do not carry content.
 
 ## Test (parked or with WinPlay)
 
-1. Temporarily disable CarPlay26 and any other Spotify interface modifiers in Choicy,
-   leaving the probe enabled for Spotify. This isolates stock Spotify behavior.
-2. With CarPlay disconnected, fully quit Spotify. Launch Spotify on the iPhone;
+1. Keep CarPlay26 enabled for the renderer test. Disable unrelated Spotify interface
+   modifiers in Choicy, leaving both probe modules enabled in their target processes.
+2. Disconnect CarPlay and respring after installing so the existing renderer host is restarted.
+3. With CarPlay disconnected, fully quit Spotify. Launch Spotify on the iPhone;
    wait 15–20 seconds, then fully quit it again.
-3. Connect CarPlay while the vehicle is parked (or use WinPlay for a first pass).
+4. Connect CarPlay while the vehicle is parked (or use WinPlay for a first pass).
    Launch Spotify from CarPlay if it is not already running. Wait 15 seconds.
-4. Visit each available tab, waiting 3–5 seconds per tab; open an album or playlist,
+5. Visit each available tab, waiting 3–5 seconds per tab; open an album or playlist,
    return, open Now Playing, then return. Disconnect CarPlay.
-5. Retrieve the new log (the earlier logs are untouched):
+6. Retrieve the new logs (the earlier logs are untouched):
 
    ```sh
-   find /var/mobile/Containers/Data/Application -path '*/tmp/carplay_probe_v4.log' -print -exec cat {} \;
+   find /var/mobile -type f \( -name carplay_probe_v5.log -o -name carplay_renderer_probe_v5.log \) -print -exec cat {} \; 2>/dev/null
    ```
 
-   If permission is denied, run the same command in an authorized root shell.
-   Share only the v4 output. Repeat on the actual vehicle while parked if WinPlay
+   If the renderer file is not visible, the Spotify-side RENDERER_SIGNAL events may still provide status without a root password.
+   Share the new v5 output. Repeat on the actual vehicle while parked if WinPlay
    behaves differently.
 
 ## Log format
@@ -61,5 +68,20 @@ The new log is separate from the previous baseline.
 - Log volume is bounded per process. A gate or event cap emits a limit marker.
 
 The probe will not establish that any specific failed gate causes layout selection
-without further evidence. The 0.0.4 source has not been built on an iOS SDK or tested
+without further evidence. The 0.0.5 source has not been built on an iOS SDK or tested
 on a device in the assistant environment.
+
+## Renderer log
+
+- LOADED / REQUEST: host injection and explicit capture/query requests.
+- RENDER: changed/forced snapshots, bounded view count, window and controller
+  classes, coarse geometry, appearance style, layout signature and walk time.
+  Sampling runs on the main thread twice per second for at most ten minutes per
+  activation, recording only changes or explicit requests. Short transients may
+  be missed. Walk time measures observation cost, not styling duration.
+- RENDERER_SIGNAL: the Spotify-side process receives fixed Darwin notifications
+  for renderer load, capture requests, write status and observed layout changes.
+  The original CarPlay26 capture request/saved notifications are also monitored.
+  A missing notification is not proof a report was not written.
+- No arbitrary labels, artwork bytes, search terms, media titles or user content
+  are collected. No root access is needed to read the Spotify log.
