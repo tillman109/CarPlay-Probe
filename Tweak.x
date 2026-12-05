@@ -12,6 +12,7 @@
 #import <CarPlay/CarPlay.h>
 #import <dlfcn.h>
 #import <string.h>
+#import <execinfo.h>
 #import <os/lock.h>
 #import <substrate.h>
 #if __has_include(<ptrauth.h>)
@@ -106,11 +107,21 @@ static bool hook_avc(uint32_t count, probe_build_version_t *versions) {
 
         if (req) {
             BOOL spoof = (SPOOF && gCarPlayConnected && req <= IOS26_MAX);
-            NSString *key = [NSString stringWithFormat:@"%s+%lx/%x/%d", ci.image, (unsigned long)ci.offset, req, spoof];
+            // The immediate caller is the statically linked __isPlatformVersionAtLeast helper,
+            // identical for every check in an image. The real call site is the next frame up
+            // (frames[2]); record a short chain so distinct gates are logged separately.
+            void *frames[8];
+            int n = backtrace(frames, 8);
+            NSMutableString *chain = [NSMutableString string];
+            for (int i = 2; i < n && i < 6; i++) {
+                CallerInfo f = Describe(StripPtr(frames[i]));
+                [chain appendFormat:@" <- %s+0x%lx", f.image, (unsigned long)f.offset];
+            }
+            NSString *key = [NSString stringWithFormat:@"%x/%d/%@", req, spoof, chain];
             if (FirstTimeSeeing(key)) {
-                Log(@"avc FAIL need iOS %u.%u.%u  caller=%s+0x%lx  carplay=%d  spoofed=%d",
+                Log(@"avc FAIL need iOS %u.%u.%u  carplay=%d spoofed=%d  site%@",
                     req >> 16, (req >> 8) & 0xff, req & 0xff,
-                    ci.image, (unsigned long)ci.offset, (int)gCarPlayConnected, (int)spoof);
+                    (int)gCarPlayConnected, (int)spoof, chain);
             }
             if (spoof) result = true;
         }
