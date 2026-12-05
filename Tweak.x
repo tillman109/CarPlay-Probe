@@ -1,7 +1,7 @@
-// SpotifyCarPlayProbe 0.0.3 — diagnostic-only, iOS 16+.
+// SpotifyCarPlayProbe 0.0.4 — diagnostic-only, iOS 16+.
 // All original availability answers, template arguments and completion handlers
 // are preserved. No feature flags, layouts, vehicle limits or OS versions change.
-// New log: <Spotify data container>/tmp/carplay_probe_v2.log
+// New log: <Spotify data container>/tmp/carplay_probe_v4.log
 #import <UIKit/UIKit.h>
 #import <CarPlay/CarPlay.h>
 #import <dlfcn.h>
@@ -11,6 +11,9 @@
 #import <stdatomic.h>
 #import <substrate.h>
 #import <unistd.h>
+#import <pthread.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
 #if __has_include(<ptrauth.h>)
 #import <ptrauth.h>
 #endif
@@ -20,7 +23,7 @@
 typedef void (^ProbeCompletion)(BOOL, NSError *);
 
 #define IOS_PLATFORM 2u
-#define PROBE_VERSION @"0.0.3"
+#define PROBE_VERSION @"0.0.4"
 #define MAX_UNIQUE_GATES 1500u
 #define MAX_LOG_EVENTS 2500u
 
@@ -91,6 +94,19 @@ __attribute__((noinline)) static NSString *BacktraceChain(void) {
     return chain;
 }
 
+// Capture a slightly deeper stack for actual template requests and mutations.
+// The first explicit caller is independently captured by the hook itself.
+__attribute__((noinline)) static NSString *TemplateBacktrace(void) {
+    void *frames[18];
+    int n = backtrace(frames, 18);
+    NSMutableString *chain = [NSMutableString string];
+    for (int i = 2; i < n && i < 15; i++) {
+        CallerInfo f = Describe(StripPtr(frames[i]));
+        [chain appendFormat:@" <- %s+0x%lx", f.image, (unsigned long)f.offset];
+    }
+    return chain;
+}
+
 static void LogAt(uint32_t state, NSString *fmt, ...) NS_FORMAT_FUNCTION(2,3);
 static void LogAt(uint32_t state, NSString *fmt, ...) {
     unsigned event = atomic_fetch_add_explicit(&gLogEvents, 1, memory_order_relaxed);
@@ -106,13 +122,16 @@ static void LogAt(uint32_t state, NSString *fmt, ...) {
             msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
             va_end(ap);
         }
+        uint64_t tid = 0;
+        pthread_threadid_np(NULL, &tid);
         NSString *line = [NSString stringWithFormat:
-            @"%.3f pid=%d seq=%u session=%u phase=%s carplay=%d %@\n",
+            @"%.3f pid=%d seq=%u session=%u phase=%s carplay=%d tid=%llu %@\n",
             [NSDate timeIntervalSinceReferenceDate], getpid(), event + 1u,
-            state >> 2, Phase(state), (state & 3u) == 1u, msg];
+            state >> 2, Phase(state), (state & 3u) == 1u,
+            (unsigned long long)tid, msg];
         // Do not allow diagnostic file errors to disrupt Spotify.
         @synchronized (gLogLock) {
-            NSLog(@"[CPProbeV2] %@", line);
+            NSLog(@"[CPProbeV4] %@", line);
             NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:gLogPath];
             if (!fh) {
                 [line writeToFile:gLogPath atomically:NO encoding:NSUTF8StringEncoding error:NULL];
@@ -287,22 +306,41 @@ static NSString *ClassCounts(NSDictionary<NSString *, NSNumber *> *counts) {
     return parts.count ? [parts componentsJoinedByString:@","] : @"none";
 }
 
+// Public legacy row APIs are read only if the runtime implements the selector.
+// Only counts are retained: never log image titles, contents, or image bytes.
+static NSInteger ArrayCountForSelector(id item, NSString *name) {
+    SEL sel = NSSelectorFromString(name);
+    if (![item respondsToSelector:sel]) return -1;
+    id value = ((id (*)(id, SEL))objc_msgSend)(item, sel);
+    if (!value) return 0;
+    return [value isKindOfClass:[NSArray class]] ? (NSInteger)[value count] : -1;
+}
+
 // Record the actual shape of the template after CarPlay has accepted it.
-// Item descriptions and artwork are never accessed.
+// Only structural metadata is inspected; no item descriptions or artwork bytes are logged.
 static NSString *ListShape(CPListTemplate *tpl) {
     NSArray<CPListSection *> *sections = tpl.sections;
     NSMutableDictionary<NSString *, NSNumber *> *counts = [NSMutableDictionary dictionary];
     NSMutableArray<NSString *> *sectionShapes = [NSMutableArray array];
+    NSMutableArray<NSString *> *rowShapes = [NSMutableArray array];
     NSUInteger scanned = 0, allItems = 0, idx = 0;
     for (CPListSection *section in sections) {
         NSArray *items = section.items;
         allItems += items.count;
         NSMutableDictionary<NSString *, NSNumber *> *local = [NSMutableDictionary dictionary];
+        NSUInteger itemIndex = 0;
         for (id item in items) {
             if (scanned >= 160) break;
             NSString *name = NSStringFromClass([item class]);
             counts[name] = @([counts[name] unsignedIntegerValue] + 1);
             local[name] = @([local[name] unsignedIntegerValue] + 1);
+            if ([item isKindOfClass:[CPListImageRowItem class]] && rowShapes.count < 12) {
+                NSInteger images = ArrayCountForSelector(item, @"gridImages");
+                NSInteger titles = ArrayCountForSelector(item, @"imageTitles");
+                [rowShapes addObject:[NSString stringWithFormat:@"%lu.%lu:images=%ld,titles=%ld",
+                    (unsigned long)idx, (unsigned long)itemIndex, (long)images, (long)titles]];
+            }
+            itemIndex++;
             scanned++;
         }
         if (idx < 12) {
@@ -312,11 +350,12 @@ static NSString *ListShape(CPListTemplate *tpl) {
         idx++;
     }
     return [NSString stringWithFormat:
-        @"sections=%lu items=%lu scanned=%lu classes={%@} section_shape=[%@]%@",
+        @"sections=%lu items=%lu scanned=%lu classes={%@} section_shape=[%@] legacy_rows=[%@]%@",
         (unsigned long)sections.count, (unsigned long)allItems,
         (unsigned long)scanned, ClassCounts(counts),
         [sectionShapes componentsJoinedByString:@";"],
-        sections.count > 12 ? @" truncated" : @""];
+        [rowShapes componentsJoinedByString:@";"],
+        sections.count > 12 || allItems > scanned ? @" truncated" : @""];
 }
 
 static void DescribeTemplate(uint32_t state, NSString *event, CPTemplate *tpl, BOOL children) {
@@ -352,11 +391,17 @@ static void DescribeTemplate(uint32_t state, NSString *event, CPTemplate *tpl, B
 
 // CarPlay APIs are main-thread UI APIs. Skip any unexpected off-main event
 // rather than reading live UI objects from an arbitrary queue.
-static void TraceTemplate(NSString *event, CPTemplate *tpl, BOOL children) {
+__attribute__((noinline)) static void TraceTemplate(NSString *event, CPTemplate *tpl,
+                                                   BOOL children, void *ret) {
     if (tDiagnostic || ![NSThread isMainThread]) return;
     tDiagnostic = YES;
     @try {
-        DescribeTemplate(State(), event, tpl, children);
+        uint32_t state = State();
+        CallerInfo caller = Describe(ret);
+        LogAt(state, @"TEMPLATE_SITE %@ T%lu caller=%s+0x%lx site%@",
+            event, (unsigned long)TemplateID(tpl),
+            caller.image, (unsigned long)caller.offset, TemplateBacktrace());
+        DescribeTemplate(state, event, tpl, children);
     } @catch (NSException *exception) {
         LogAt(State(), @"TEMPLATE %@ snapshot unavailable", event);
     } @finally {
@@ -404,45 +449,52 @@ static void SnapshotVisible(void) {
 %hook CPInterfaceController
 - (void)setRootTemplate:(CPTemplate *)rootTemplate animated:(BOOL)animated
              completion:(ProbeCompletion)completion {
+    void *ret = StripPtr(__builtin_return_address(0));
     RememberController(self);
-    TraceTemplate(@"set-root-request", rootTemplate, YES);
+    TraceTemplate(@"set-root-request", rootTemplate, YES, ret);
     %orig;
 }
 - (void)pushTemplate:(CPTemplate *)template animated:(BOOL)animated
           completion:(ProbeCompletion)completion {
+    void *ret = StripPtr(__builtin_return_address(0));
     RememberController(self);
-    TraceTemplate(@"push-request", template, YES);
+    TraceTemplate(@"push-request", template, YES, ret);
     %orig;
 }
 - (void)presentTemplate:(CPTemplate *)template animated:(BOOL)animated
              completion:(ProbeCompletion)completion {
+    void *ret = StripPtr(__builtin_return_address(0));
     RememberController(self);
-    TraceTemplate(@"present-request", template, YES);
+    TraceTemplate(@"present-request", template, YES, ret);
     %orig;
 }
 - (void)setRootTemplate:(CPTemplate *)rootTemplate animated:(BOOL)animated {
+    void *ret = StripPtr(__builtin_return_address(0));
     RememberController(self);
-    TraceTemplate(@"set-root-legacy-request", rootTemplate, YES);
+    TraceTemplate(@"set-root-legacy-request", rootTemplate, YES, ret);
     %orig;
 }
 - (void)pushTemplate:(CPTemplate *)template animated:(BOOL)animated {
+    void *ret = StripPtr(__builtin_return_address(0));
     RememberController(self);
-    TraceTemplate(@"push-legacy-request", template, YES);
+    TraceTemplate(@"push-legacy-request", template, YES, ret);
     %orig;
 }
 %end
 
 %hook CPListTemplate
 - (void)updateSections:(NSArray<CPListSection *> *)sections {
+    void *ret = StripPtr(__builtin_return_address(0));
     %orig;
-    TraceTemplate(@"sections-updated", self, NO);
+    TraceTemplate(@"sections-updated", self, NO, ret);
 }
 %end
 
 %hook CPTabBarTemplate
 - (void)updateTemplates:(NSArray<CPTemplate *> *)templates {
+    void *ret = StripPtr(__builtin_return_address(0));
     %orig;
-    TraceTemplate(@"tabs-updated", self, YES);
+    TraceTemplate(@"tabs-updated", self, YES, ret);
 }
 %end
 
@@ -454,6 +506,19 @@ static void ReportCarPlayClasses(uint32_t state) {
     };
     for (size_t i = 0; i < sizeof names / sizeof *names; i++)
         LogAt(state, @"CLASS %s present=%d", names[i], NSClassFromString(@(names[i])) != nil);
+
+    Class rowClass = NSClassFromString(@"CPListImageRowItem");
+    const char *selectors[] = {
+        "initWithText:images:", "initWithText:images:imageTitles:",
+        "gridImages", "imageTitles", "updateImages:",
+        "initWithText:elements:allowsMultipleLines:", "elements",
+        "allowsMultipleLines", "updateElements:"
+    };
+    for (size_t i = 0; i < sizeof selectors / sizeof *selectors; i++) {
+        SEL sel = NSSelectorFromString(@(selectors[i]));
+        BOOL present = rowClass && class_getInstanceMethod(rowClass, sel) != NULL;
+        LogAt(state, @"API CPListImageRowItem %s present=%d", selectors[i], present);
+    }
 }
 
 %ctor {
@@ -463,7 +528,7 @@ static void ReportCarPlayClasses(uint32_t state) {
         gTemplateIDs = [[NSMapTable alloc]
             initWithKeyOptions:NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality
             valueOptions:NSPointerFunctionsStrongMemory capacity:32];
-        gLogPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"carplay_probe_v2.log"];
+        gLogPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"carplay_probe_v4.log"];
         %init;
         void *sym = dlsym(RTLD_DEFAULT, "_availability_version_check");
         if (sym) MSHookFunction(sym, (void *)hook_avc, (void **)&orig_avc);
