@@ -8,8 +8,8 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = SpotifyCarPlayProbe
 SpotifyCarPlayProbe_FILES = Tweak.x
-# Default = probe only. Build with `make SPOOF=1` to also spoof iOS 26.x for Spotify's own code.
-SpotifyCarPlayProbe_CFLAGS = -fobjc-arc -DSPOOF=$(or $(SPOOF),0)
+# Diagnostic only; no OS-version spoofing in this source.
+SpotifyCarPlayProbe_CFLAGS = -fobjc-arc
 SpotifyCarPlayProbe_FRAMEWORKS = UIKit CarPlay
 
 include $(THEOS_MAKE_PATH)/tweak.mk

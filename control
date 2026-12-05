@@ -1,9 +1,9 @@
 Package: com.example.spotifycarplayprobe
 Name: SpotifyCarPlayProbe
 Depends: mobilesubstrate
-Version: 0.0.1
+Version: 0.0.2
 Architecture: iphoneos-arm
-Description: Logs (and optionally spoofs) iOS version gates hit by Spotify while CarPlay is connected
+Description: Read-only Spotify CarPlay availability and template diagnostics
 Maintainer: you
 Author: you
 Section: Tweaks

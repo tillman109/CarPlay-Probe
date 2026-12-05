@@ -2,11 +2,6 @@ name: Build tweak
 
 on:
   workflow_dispatch:
-    inputs:
-      spoof:
-        description: "Build with SPOOF=1 (also spoof iOS 26.x for Spotify's own code during CarPlay)"
-        type: boolean
-        default: false
   push:
     branches: [main]
 
@@ -28,9 +23,7 @@ jobs:
           echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
 
       - name: Build rootless .deb
-        env:
-          SPOOF_VAL: ${{ inputs.spoof && '1' || '0' }}
-        run: gmake clean package SPOOF="$SPOOF_VAL" FINALPACKAGE=1
+        run: gmake clean package FINALPACKAGE=1
 
       - name: Upload package
         uses: actions/upload-artifact@v4

@@ -1,41 +1,58 @@
-// SpotifyCarPlayProbe — written against Spotify 9.2.0 (920002054), iOS 16.x rootless.
-// UNTESTED: not compiled or run on a device when written.
-//
-// Default build: logs every iOS-version gate that FAILS inside Spotify's own code,
-// plus CarPlay scene lifecycle and whether the iOS 26 CarPlay row-element classes exist.
-// `make SPOOF=1`: additionally makes iOS <= 26.x checks made from Spotify's own code
-// pass while a CarPlay scene is connected.
-//
-// Log file: <Spotify data container>/tmp/carplay_probe.log   (also NSLog, tag [CPProbe])
-
+// SpotifyCarPlayProbe 0.0.2 — diagnostic-only, iOS 16+.
+// All original availability answers, template arguments and completion handlers
+// are preserved. No feature flags, layouts, vehicle limits or OS versions change.
+// New log: <Spotify data container>/tmp/carplay_probe_v2.log
 #import <UIKit/UIKit.h>
 #import <CarPlay/CarPlay.h>
 #import <dlfcn.h>
 #import <string.h>
 #import <execinfo.h>
 #import <os/lock.h>
+#import <stdatomic.h>
 #import <substrate.h>
+#import <unistd.h>
 #if __has_include(<ptrauth.h>)
 #import <ptrauth.h>
 #endif
 
-#ifndef SPOOF
-#define SPOOF 0
-#endif
-
-// dyld packs versions as major<<16 | minor<<8 | patch
-#define IOS26_MAX        0x001AFFFFu   // 26.255.255
-#define PLATFORM_IOS_VAL 2u
+#define IOS_PLATFORM 2u
+#define PROBE_VERSION @"0.0.2"
+#define MAX_UNIQUE_GATES 1500u
+#define MAX_LOG_EVENTS 2500u
 
 typedef struct { uint32_t platform; uint32_t version; } probe_build_version_t;
+typedef struct { BOOL inApp; char image[96]; uintptr_t offset; } CallerInfo;
 
-static volatile BOOL gCarPlayConnected = NO;
-static NSString *gLogPath = nil;
-static NSMutableSet<NSString *> *gSeen = nil;
+// State packs the session number in high bits and phase in the low two bits:
+// 0 = before first connection, 1 = connected, 2 = disconnected.
+static atomic_uint gState = 0;
+static atomic_uint gLogEvents = 0;
+static NSString *gLogPath;
+static NSObject *gLogLock;
+static NSMutableSet<NSString *> *gSeen;
 static os_unfair_lock gSeenLock = OS_UNFAIR_LOCK_INIT;
-static __thread BOOL tInHook = NO;   // re-entrancy guard (logging itself does availability checks)
+static BOOL gGateLimitReported = NO;
+static __thread BOOL tDiagnostic = NO;
+static NSMapTable<CPTemplate *, NSNumber *> *gTemplateIDs;
+static NSUInteger gNextTemplateID = 0;
 
-typedef struct { BOOL inApp; char image[64]; uintptr_t offset; } CallerInfo;
+// Only accessed on the main thread. A weak controller reference does not extend
+// the lifetime of a CarPlay session.
+static __weak CPInterfaceController *gController;
+static NSTimer *gSnapshotTimer;
+static NSString *gLastVisible;
+
+static inline uint32_t State(void) {
+    return atomic_load_explicit(&gState, memory_order_relaxed);
+}
+
+static const char *Phase(uint32_t state) {
+    switch (state & 3u) {
+        case 1: return "connected";
+        case 2: return "disconnected";
+        default: return "before";
+    }
+}
 
 static inline void *StripPtr(void *p) {
 #if __has_feature(ptrauth_calls)
@@ -49,7 +66,6 @@ static CallerInfo Describe(void *addr) {
     CallerInfo ci = { NO, "?", 0 };
     Dl_info info;
     if (addr && dladdr(addr, &info) && info.dli_fname) {
-        // "Inside the app bundle" = any image living under *.app/ (main binary + bundled frameworks)
         ci.inApp = (strstr(info.dli_fname, ".app/") != NULL);
         const char *base = strrchr(info.dli_fname, '/');
         strlcpy(ci.image, base ? base + 1 : info.dli_fname, sizeof ci.image);
@@ -58,136 +74,440 @@ static CallerInfo Describe(void *addr) {
     return ci;
 }
 
-static void Log(NSString *fmt, ...) {
-    va_list ap; va_start(ap, fmt);
-    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
-    va_end(ap);
-    NSLog(@"[CPProbe] %@", msg);
-    NSString *line = [NSString stringWithFormat:@"%.3f %@\n", [NSDate timeIntervalSinceReferenceDate], msg];
-    @synchronized (gSeen) {
-        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:gLogPath];
-        if (!fh) { [line writeToFile:gLogPath atomically:NO encoding:NSUTF8StringEncoding error:nil]; return; }
-        @try { [fh seekToEndOfFile]; [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; } @catch (...) {}
-        [fh closeFile];
+// Skip this helper and the hook frame; retain callers above the hook.
+// We retain image-relative offsets, not raw process addresses.
+__attribute__((noinline)) static NSString *BacktraceChain(void) {
+    void *frames[12];
+    int n = backtrace(frames, 12);
+    NSMutableString *chain = [NSMutableString string];
+    for (int i = 2; i < n && i < 9; i++) {
+        CallerInfo f = Describe(StripPtr(frames[i]));
+        [chain appendFormat:@" <- %s+0x%lx", f.image, (unsigned long)f.offset];
+    }
+    return chain;
+}
+
+static void LogAt(uint32_t state, NSString *fmt, ...) NS_FORMAT_FUNCTION(2,3);
+static void LogAt(uint32_t state, NSString *fmt, ...) {
+    unsigned event = atomic_fetch_add_explicit(&gLogEvents, 1, memory_order_relaxed);
+    if (event > MAX_LOG_EVENTS) return;
+    BOOL wasDiagnostic = tDiagnostic;
+    tDiagnostic = YES;
+    @try {
+        NSString *msg;
+        if (event == MAX_LOG_EVENTS) {
+            msg = @"LIMIT reached: further records suppressed for this process";
+        } else {
+            va_list ap; va_start(ap, fmt);
+            msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
+            va_end(ap);
+        }
+        NSString *line = [NSString stringWithFormat:
+            @"%.3f pid=%d seq=%u session=%u phase=%s carplay=%d %@\n",
+            [NSDate timeIntervalSinceReferenceDate], getpid(), event + 1u,
+            state >> 2, Phase(state), (state & 3u) == 1u, msg];
+        // Do not allow diagnostic file errors to disrupt Spotify.
+        @synchronized (gLogLock) {
+            NSLog(@"[CPProbeV2] %@", line);
+            NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:gLogPath];
+            if (!fh) {
+                [line writeToFile:gLogPath atomically:NO encoding:NSUTF8StringEncoding error:NULL];
+            } else {
+                @try {
+                    [fh seekToEndOfFile];
+                    [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+                } @finally {
+                    [fh closeFile];
+                }
+            }
+        }
+    } @catch (NSException *exception) {
+        // Intentionally do not log exception messages: they can contain app data.
+    } @finally {
+        tDiagnostic = wasDiagnostic;
     }
 }
 
-static BOOL FirstTimeSeeing(NSString *key) {
+static BOOL FirstGate(NSString *key, uint32_t state) {
+    BOOL fresh = NO, reportLimit = NO;
     os_unfair_lock_lock(&gSeenLock);
-    BOOL isNew = ![gSeen containsObject:key];
-    if (isNew) [gSeen addObject:key];
-    os_unfair_lock_unlock(&gSeenLock);
-    return isNew;
+    @try {
+        if ([gSeen count] < MAX_UNIQUE_GATES) {
+            fresh = ![gSeen containsObject:key];
+            if (fresh) [gSeen addObject:key];
+        } else if (!gGateLimitReported) {
+            gGateLimitReported = YES;
+            reportLimit = YES;
+        }
+    } @finally {
+        os_unfair_lock_unlock(&gSeenLock);
+    }
+    if (reportLimit) LogAt(state, @"GATE_LIMIT reached");
+    return fresh;
 }
 
-static BOOL ShouldSpoofCaller(void *ret) {
-#if SPOOF
-    if (!gCarPlayConnected || tInHook) return NO;
-    return Describe(ret).inApp;
-#else
-    return NO;
-#endif
+static void ReportGate(NSString *kind, uint32_t state, uint32_t req,
+                       CallerInfo caller, NSString *chain) {
+    // Including session AND phase fixes the old cross-connection deduplication.
+    NSString *key = [NSString stringWithFormat:@"%u/%@/%x/%s/%lx/%@",
+        state, kind, req, caller.image, (unsigned long)caller.offset, chain];
+    if (!FirstGate(key, state)) return;
+    LogAt(state, @"GATE %@ need=%u.%u.%u caller=%s+0x%lx site%@",
+        kind, req >> 16, (req >> 8) & 0xff, req & 0xff,
+        caller.image, (unsigned long)caller.offset, chain);
 }
 
-// ---- Compiled @available / #available checks -------------------------------------------
 static bool (*orig_avc)(uint32_t, probe_build_version_t *);
-
 static bool hook_avc(uint32_t count, probe_build_version_t *versions) {
     void *ret = StripPtr(__builtin_return_address(0));
     bool real = orig_avc(count, versions);
-    if (tInHook || real) return real;       // only failing gates are interesting
-    tInHook = YES;
-
-    bool result = real;
-    CallerInfo ci = Describe(ret);
-    if (ci.inApp) {
-        uint32_t req = 0;
-        for (uint32_t i = 0; i < count; i++)
-            if (versions[i].platform == PLATFORM_IOS_VAL && versions[i].version > req) req = versions[i].version;
-
-        if (req) {
-            BOOL spoof = (SPOOF && gCarPlayConnected && req <= IOS26_MAX);
-            // The immediate caller is the statically linked __isPlatformVersionAtLeast helper,
-            // identical for every check in an image. The real call site is the next frame up
-            // (frames[2]); record a short chain so distinct gates are logged separately.
-            void *frames[8];
-            int n = backtrace(frames, 8);
-            NSMutableString *chain = [NSMutableString string];
-            for (int i = 2; i < n && i < 6; i++) {
-                CallerInfo f = Describe(StripPtr(frames[i]));
-                [chain appendFormat:@" <- %s+0x%lx", f.image, (unsigned long)f.offset];
+    if (tDiagnostic || real || !versions || count > 64) return real;
+    tDiagnostic = YES;
+    @try {
+        CallerInfo caller = Describe(ret);
+        if (caller.inApp) {
+            uint32_t req = 0;
+            for (uint32_t i = 0; i < count; i++) {
+                if (versions[i].platform == IOS_PLATFORM && versions[i].version > req)
+                    req = versions[i].version;
             }
-            NSString *key = [NSString stringWithFormat:@"%x/%d/%@", req, spoof, chain];
-            if (FirstTimeSeeing(key)) {
-                Log(@"avc FAIL need iOS %u.%u.%u  carplay=%d spoofed=%d  site%@",
-                    req >> 16, (req >> 8) & 0xff, req & 0xff,
-                    (int)gCarPlayConnected, (int)spoof, chain);
-            }
-            if (spoof) result = true;
+            if (req) ReportGate(@"compiled", State(), req, caller, BacktraceChain());
         }
+    } @catch (NSException *exception) {
+    } @finally {
+        tDiagnostic = NO;
     }
-    tInHook = NO;
-    return result;
+    return real;
 }
 
-// ---- ObjC version getters ---------------------------------------------------------------
+// Direct version reads are not necessarily availability checks. Record them
+// separately, preserving the actual return value.
+static void ReportVersionRead(NSString *kind, void *ret) {
+    if (tDiagnostic) return;
+    tDiagnostic = YES;
+    @try {
+        CallerInfo caller = Describe(ret);
+        if (caller.inApp) {
+            uint32_t state = State();
+            NSString *chain = BacktraceChain();
+            NSString *key = [NSString stringWithFormat:@"%u/read/%@/%s/%lx/%@",
+                state, kind, caller.image, (unsigned long)caller.offset, chain];
+            if (FirstGate(key, state))
+                LogAt(state, @"VERSION_READ %@ caller=%s+0x%lx site%@",
+                    kind, caller.image, (unsigned long)caller.offset, chain);
+        }
+    } @catch (NSException *exception) {
+    } @finally {
+        tDiagnostic = NO;
+    }
+}
+
+// Log Objective-C availability checks as well; all return values remain original.
 %hook NSProcessInfo
 - (NSOperatingSystemVersion)operatingSystemVersion {
-    NSOperatingSystemVersion v = %orig;
-    if (ShouldSpoofCaller(StripPtr(__builtin_return_address(0)))) {
-        v.majorVersion = 26; v.minorVersion = 0; v.patchVersion = 0;
-    }
-    return v;
+    void *ret = StripPtr(__builtin_return_address(0));
+    NSOperatingSystemVersion real = %orig;
+    ReportVersionRead(@"NSProcessInfo.operatingSystemVersion", ret);
+    return real;
 }
 - (BOOL)isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion)version {
-    BOOL r = %orig;
-    if (!r && version.majorVersion <= 26 && ShouldSpoofCaller(StripPtr(__builtin_return_address(0)))) return YES;
-    return r;
+    void *ret = StripPtr(__builtin_return_address(0));
+    BOOL real = %orig;
+    if (!real && !tDiagnostic &&
+        version.majorVersion >= 0 && version.majorVersion <= 255 &&
+        version.minorVersion >= 0 && version.minorVersion <= 255 &&
+        version.patchVersion >= 0 && version.patchVersion <= 255) {
+        tDiagnostic = YES;
+        @try {
+            CallerInfo caller = Describe(ret);
+            if (caller.inApp) {
+                uint32_t req = ((uint32_t)version.majorVersion << 16) |
+                    ((uint32_t)version.minorVersion << 8) | (uint32_t)version.patchVersion;
+                ReportGate(@"objc", State(), req, caller, BacktraceChain());
+            }
+        } @catch (NSException *exception) {
+        } @finally {
+            tDiagnostic = NO;
+        }
+    }
+    return real;
 }
 %end
 
 %hook UIDevice
 - (NSString *)systemVersion {
-    if (ShouldSpoofCaller(StripPtr(__builtin_return_address(0)))) return @"26.0";
-    return %orig;
+    void *ret = StripPtr(__builtin_return_address(0));
+    NSString *real = %orig;
+    ReportVersionRead(@"UIDevice.systemVersion", ret);
+    return real;
 }
 %end
 
-// ---- CarPlay lifecycle + what the OS actually offers ------------------------------------
-static void ReportCarPlayClasses(void) {
+// Only emit known generic navigation names. Never log playlist, artist,
+// track, search query, account or other arbitrary title strings.
+static NSString *SafeRole(CPTemplate *tpl) {
+    if (!tpl) return @"none";
+    NSString *candidate = tpl.tabTitle;
+    if (!candidate.length && [tpl isKindOfClass:[CPListTemplate class]])
+        candidate = ((CPListTemplate *)tpl).title;
+    NSArray<NSString *> *known = @[@"home", @"search", @"library", @"your library",
+        @"browse", @"now playing", @"recently played", @"playlists", @"albums",
+        @"artists", @"podcasts", @"queue", @"jam", @"made for you"];
+    NSString *normalized = [candidate lowercaseString];
+    for (NSString *name in known) if ([normalized isEqualToString:name]) return name;
+    if ([tpl isKindOfClass:[CPNowPlayingTemplate class]]) return @"now playing";
+    return @"other";
+}
+
+static NSUInteger TemplateID(CPTemplate *tpl) {
+    if (!tpl) return 0;
+    @synchronized (gTemplateIDs) {
+        NSNumber *existing = [gTemplateIDs objectForKey:tpl];
+        if (existing) return existing.unsignedIntegerValue;
+        NSNumber *newID = @(++gNextTemplateID);
+        [gTemplateIDs setObject:newID forKey:tpl];
+        return newID.unsignedIntegerValue;
+    }
+}
+
+static NSString *TemplateBrief(CPTemplate *tpl) {
+    if (!tpl) return @"none";
+    return [NSString stringWithFormat:@"T%lu:%@:%@",
+        (unsigned long)TemplateID(tpl), NSStringFromClass([tpl class]), SafeRole(tpl)];
+}
+
+static NSString *ClassCounts(NSDictionary<NSString *, NSNumber *> *counts) {
+    NSMutableArray *parts = [NSMutableArray array];
+    for (NSString *name in [[counts allKeys] sortedArrayUsingSelector:@selector(compare:)])
+        [parts addObject:[NSString stringWithFormat:@"%@=%@", name, counts[name]]];
+    return parts.count ? [parts componentsJoinedByString:@","] : @"none";
+}
+
+// Record the actual shape of the template after CarPlay has accepted it.
+// Item descriptions and artwork are never accessed.
+static NSString *ListShape(CPListTemplate *tpl) {
+    NSArray<CPListSection *> *sections = tpl.sections;
+    NSMutableDictionary<NSString *, NSNumber *> *counts = [NSMutableDictionary dictionary];
+    NSMutableArray<NSString *> *sectionShapes = [NSMutableArray array];
+    NSUInteger scanned = 0, allItems = 0, idx = 0;
+    for (CPListSection *section in sections) {
+        NSArray *items = section.items;
+        allItems += items.count;
+        NSMutableDictionary<NSString *, NSNumber *> *local = [NSMutableDictionary dictionary];
+        for (id item in items) {
+            if (scanned >= 160) break;
+            NSString *name = NSStringFromClass([item class]);
+            counts[name] = @([counts[name] unsignedIntegerValue] + 1);
+            local[name] = @([local[name] unsignedIntegerValue] + 1);
+            scanned++;
+        }
+        if (idx < 12) {
+            [sectionShapes addObject:[NSString stringWithFormat:@"%lu:%lu{%@}",
+                (unsigned long)idx, (unsigned long)items.count, ClassCounts(local)]];
+        }
+        idx++;
+    }
+    return [NSString stringWithFormat:
+        @"sections=%lu items=%lu scanned=%lu classes={%@} section_shape=[%@]%@",
+        (unsigned long)sections.count, (unsigned long)allItems,
+        (unsigned long)scanned, ClassCounts(counts),
+        [sectionShapes componentsJoinedByString:@";"],
+        sections.count > 12 ? @" truncated" : @""];
+}
+
+static void DescribeTemplate(uint32_t state, NSString *event, CPTemplate *tpl, BOOL children) {
+    if (!tpl) {
+        LogAt(state, @"TEMPLATE %@ none", event);
+        return;
+    }
+    if ([tpl isKindOfClass:[CPListTemplate class]]) {
+        LogAt(state, @"TEMPLATE %@ %@ %@", event, TemplateBrief(tpl),
+            ListShape((CPListTemplate *)tpl));
+    } else if ([tpl isKindOfClass:[CPTabBarTemplate class]]) {
+        CPTabBarTemplate *tab = (CPTabBarTemplate *)tpl;
+        NSArray<CPTemplate *> *templates = tab.templates;
+        NSMutableArray *parts = [NSMutableArray array];
+        for (CPTemplate *child in templates) {
+            if (parts.count >= 12) break;
+            [parts addObject:TemplateBrief(child)];
+        }
+        LogAt(state, @"TEMPLATE %@ %@ tabs=%lu selected=%@ children=[%@]",
+            event, TemplateBrief(tpl), (unsigned long)templates.count,
+            TemplateBrief(tab.selectedTemplate), [parts componentsJoinedByString:@";"]);
+        if (children) {
+            NSUInteger n = 0;
+            for (CPTemplate *child in templates) {
+                if (n++ >= 12) break;
+                DescribeTemplate(state, @"tab-child", child, NO);
+            }
+        }
+    } else {
+        LogAt(state, @"TEMPLATE %@ %@", event, TemplateBrief(tpl));
+    }
+}
+
+// CarPlay APIs are main-thread UI APIs. Skip any unexpected off-main event
+// rather than reading live UI objects from an arbitrary queue.
+static void TraceTemplate(NSString *event, CPTemplate *tpl, BOOL children) {
+    if (tDiagnostic || ![NSThread isMainThread]) return;
+    tDiagnostic = YES;
+    @try {
+        DescribeTemplate(State(), event, tpl, children);
+    } @catch (NSException *exception) {
+        LogAt(State(), @"TEMPLATE %@ snapshot unavailable", event);
+    } @finally {
+        tDiagnostic = NO;
+    }
+}
+
+static void RememberController(CPInterfaceController *controller) {
+    if ([NSThread isMainThread]) gController = controller;
+}
+
+// Monitor only identity changes, twice per second WHILE connected. This captures
+// user-driven tab selections and pop/dismiss events without intercepting delegates.
+static void SnapshotVisible(void) {
+    uint32_t state = State();
+    if ((state & 3u) != 1u || tDiagnostic || ![NSThread isMainThread]) return;
+    CPInterfaceController *controller = gController;
+    if (!controller) return;
+    tDiagnostic = YES;
+    @try {
+        CPTemplate *root = controller.rootTemplate;
+        CPTemplate *top = controller.topTemplate;
+        CPTemplate *presented = controller.presentedTemplate;
+        CPTemplate *selected = nil;
+        if ([root isKindOfClass:[CPTabBarTemplate class]])
+            selected = ((CPTabBarTemplate *)root).selectedTemplate;
+        NSString *identity = [NSString stringWithFormat:@"%lu/%lu/%lu/%lu",
+            (unsigned long)TemplateID(root), (unsigned long)TemplateID(top),
+            (unsigned long)TemplateID(selected), (unsigned long)TemplateID(presented)];
+        if (![gLastVisible isEqualToString:identity]) {
+            gLastVisible = identity;
+            LogAt(state, @"VISIBLE root=%@ top=%@ selected=%@ modal=%@",
+                TemplateBrief(root), TemplateBrief(top), TemplateBrief(selected),
+                TemplateBrief(presented));
+            CPTemplate *visible = presented ?: (top == root && selected ? selected : (top ?: selected ?: root));
+            if (visible) DescribeTemplate(state, @"visible", visible, NO);
+        }
+    } @catch (NSException *exception) {
+        // A transient scene or controller may not be ready; try at the next tick.
+    } @finally {
+        tDiagnostic = NO;
+    }
+}
+
+typedef void (^ProbeCompletion)(BOOL, NSError *);
+
+%hook CPInterfaceController
+- (void)setRootTemplate:(CPTemplate *)rootTemplate animated:(BOOL)animated
+             completion:(ProbeCompletion)completion {
+    RememberController(self);
+    TraceTemplate(@"set-root-request", rootTemplate, YES);
+    %orig;
+}
+- (void)pushTemplate:(CPTemplate *)template animated:(BOOL)animated
+          completion:(ProbeCompletion)completion {
+    RememberController(self);
+    TraceTemplate(@"push-request", template, YES);
+    %orig;
+}
+- (void)presentTemplate:(CPTemplate *)template animated:(BOOL)animated
+             completion:(ProbeCompletion)completion {
+    RememberController(self);
+    TraceTemplate(@"present-request", template, YES);
+    %orig;
+}
+- (void)setRootTemplate:(CPTemplate *)rootTemplate animated:(BOOL)animated {
+    RememberController(self);
+    TraceTemplate(@"set-root-legacy-request", rootTemplate, YES);
+    %orig;
+}
+- (void)pushTemplate:(CPTemplate *)template animated:(BOOL)animated {
+    RememberController(self);
+    TraceTemplate(@"push-legacy-request", template, YES);
+    %orig;
+}
+%end
+
+%hook CPListTemplate
+- (void)updateSections:(NSArray<CPListSection *> *)sections {
+    %orig;
+    TraceTemplate(@"sections-updated", self, NO);
+}
+%end
+
+%hook CPTabBarTemplate
+- (void)updateTemplates:(NSArray<CPTemplate *> *)templates {
+    %orig;
+    TraceTemplate(@"tabs-updated", self, YES);
+}
+%end
+
+static void ReportCarPlayClasses(uint32_t state) {
     const char *names[] = {
         "CPListImageRowItemRowElement", "CPListImageRowItemCondensedElement",
         "CPListImageRowItemGridElement", "CPListImageRowItemCardElement",
         "CPListImageRowItemImageGridElement"
     };
     for (size_t i = 0; i < sizeof names / sizeof *names; i++)
-        Log(@"class %s present=%d", names[i], NSClassFromString(@(names[i])) != nil);
+        LogAt(state, @"CLASS %s present=%d", names[i], NSClassFromString(@(names[i])) != nil);
 }
 
 %ctor {
     @autoreleasepool {
         gSeen = [NSMutableSet set];
-        gLogPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"carplay_probe.log"];
+        gLogLock = [NSObject new];
+        gTemplateIDs = [[NSMapTable alloc]
+            initWithKeyOptions:NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality
+            valueOptions:NSPointerFunctionsStrongMemory capacity:32];
+        gLogPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"carplay_probe_v2.log"];
         %init;
-
         void *sym = dlsym(RTLD_DEFAULT, "_availability_version_check");
         if (sym) MSHookFunction(sym, (void *)hook_avc, (void **)&orig_avc);
-        Log(@"loaded SPOOF=%d avc_hooked=%d os=%@", SPOOF, sym != NULL, UIDevice.currentDevice.systemVersion);
+        tDiagnostic = YES;
+        LogAt(State(), @"LOADED version=%@ diagnostic-only=1 SPOOF=0 avc_hooked=%d os=%@ spotify=%@ build=%@",
+            PROBE_VERSION, orig_avc != NULL, UIDevice.currentDevice.systemVersion,
+            [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
+            [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"]);
+        tDiagnostic = NO;
 
         NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
         Class cpScene = NSClassFromString(@"CPTemplateApplicationScene");
-        [nc addObserverForName:UISceneWillConnectNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
-            if (cpScene && [n.object isKindOfClass:cpScene]) {
-                gCarPlayConnected = YES;
-                Log(@"CarPlay scene WILL CONNECT");
-                ReportCarPlayClasses();
+        [nc addObserverForName:UISceneWillConnectNotification object:nil
+                         queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+            if (!cpScene || ![n.object isKindOfClass:cpScene]) return;
+            uint32_t next = (((State() >> 2) + 1u) << 2) | 1u;
+            atomic_store_explicit(&gState, next, memory_order_relaxed);
+            BOOL wasDiagnostic = tDiagnostic;
+            tDiagnostic = YES;
+            @try {
+                LogAt(next, @"SCENE WILL CONNECT");
+                ReportCarPlayClasses(next);
+                CPInterfaceController *controller = ((CPTemplateApplicationScene *)n.object).interfaceController;
+                if (controller) gController = controller;
+                gLastVisible = nil;
+                [gSnapshotTimer invalidate];
+                gSnapshotTimer = [NSTimer timerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
+                    SnapshotVisible();
+                }];
+                [[NSRunLoop mainRunLoop] addTimer:gSnapshotTimer forMode:NSRunLoopCommonModes];
+            } @catch (NSException *exception) {
+                LogAt(next, @"SCENE snapshot setup unavailable");
+            } @finally {
+                tDiagnostic = wasDiagnostic;
             }
         }];
-        [nc addObserverForName:UISceneDidDisconnectNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
-            if (cpScene && [n.object isKindOfClass:cpScene]) {
-                gCarPlayConnected = NO;
-                Log(@"CarPlay scene DISCONNECTED");
-            }
+        [nc addObserverForName:UISceneDidDisconnectNotification object:nil
+                         queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+            if (!cpScene || ![n.object isKindOfClass:cpScene]) return;
+            uint32_t next = (State() & ~3u) | 2u;
+            atomic_store_explicit(&gState, next, memory_order_relaxed);
+            [gSnapshotTimer invalidate];
+            gSnapshotTimer = nil;
+            gController = nil;
+            gLastVisible = nil;
+            LogAt(next, @"SCENE DISCONNECTED");
         }];
     }
 }
