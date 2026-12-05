@@ -1,4 +1,4 @@
-# SpotifyCarPlayProbe v0.0.5 (RootHide)
+# SpotifyCarPlayProbe v0.0.6 (RootHide)
 
 Diagnostic-only version of the Spotify CarPlay probe. It preserves Spotify's actual
 OS availability results and every original CarPlay template call/argument. It does
@@ -11,10 +11,10 @@ Theos and builds with `THEOS_PACKAGE_SCHEME = roothide`. It verifies that the
 package architecture is `iphoneos-arm64e` before upload. Both arm64 and arm64e
 Mach-O slices are retained. No separate RootHide conversion is intended.
 
-v0.0.5 keeps the v0.0.3 native RootHide build and adds passive call-stack
+v0.0.6 keeps the v0.0.3 native RootHide build and adds passive call-stack
 correlation for template requests/updates, OS thread IDs, legacy row counts and
 a runtime API availability matrix. All original app decisions are preserved.
-The new log is separate from the previous baseline. It also packages a separately
+v0.0.6 fixes the SDK name conflicts in the renderer helper functions. The v5 log names are unchanged. It also packages a separately
 filtered renderer observer for CarPlayTemplateUIHost. No changes to CarPlay26
 itself are required. The companion observer does not hook or modify UIKit.
 It automatically records only structural geometry and coarse layout/appearance
@@ -68,7 +68,7 @@ bypass. Cross-process notifications are best effort and do not carry content.
 - Log volume is bounded per process. A gate or event cap emits a limit marker.
 
 The probe will not establish that any specific failed gate causes layout selection
-without further evidence. The 0.0.5 source has not been built on an iOS SDK or tested
+without further evidence. The 0.0.6 source has not been built on an iOS SDK or tested
 on a device in the assistant environment.
 
 ## Renderer log

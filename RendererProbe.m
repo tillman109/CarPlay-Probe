@@ -21,13 +21,13 @@ static NSUInteger gEvents, gTicks;
 static BOOL gWriting, gReportedLimit;
 static double gLastChanged;
 
-static NSString *Rect(CGRect r) {
+static NSString *CPRendererDescribeRect(CGRect r) {
     if (CGRectIsNull(r) || CGRectIsInfinite(r)) return @"invalid";
     return [NSString stringWithFormat:@"%.0f,%.0f,%.0f,%.0f",
             r.origin.x,r.origin.y,r.size.width,r.size.height];
 }
 
-static NSString *Style(UIUserInterfaceStyle s) {
+static NSString *CPRendererDescribeStyle(UIUserInterfaceStyle s) {
     switch (s) {
         case UIUserInterfaceStyleDark: return @"dark";
         case UIUserInterfaceStyleLight: return @"light";
@@ -135,7 +135,7 @@ static void Walk(UIView *v, NSUInteger depth, NSUInteger *nodes, NSUInteger *hid
     NSString *name = NSStringFromClass(v.class);
     counts[name] = @([counts[name] unsignedIntegerValue] + 1);
     // Never read labels, artwork, accessibility text, userInfo or input.
-    NSString *rect = Rect(v.frame);
+    NSString *rect = CPRendererDescribeRect(v.frame);
     NSString *meta = [NSString stringWithFormat:@"%@:%@,h=%d,a=%.1f,r=%.0f",
         name, rect, v.hidden, v.alpha, v.layer.cornerRadius];
     [shape appendFormat:@"%lu/%@;", (unsigned long)depth, meta];
@@ -182,10 +182,10 @@ static void Snapshot(NSString *reason, BOOL force) {
             visible++;
             UIViewController *vc = w.rootViewController;
             NSString *root = vc ? NSStringFromClass(vc.class) : @"none";
-            NSString *style = Style(w.traitCollection.userInterfaceStyle);
+            NSString *style = CPRendererDescribeStyle(w.traitCollection.userInterfaceStyle);
             [roots addObject:[NSString stringWithFormat:@"%@:%@:%@",
-                root, Rect(w.bounds), style]];
-            [shape appendFormat:@"window=%@/%@/%@;",root,Rect(w.bounds),style];
+                root, CPRendererDescribeRect(w.bounds), style]];
+            [shape appendFormat:@"window=%@/%@/%@;",root,CPRendererDescribeRect(w.bounds),style];
             Walk(w,0,&nodes,&hidden,shape,counts,geometry);
         }
         uint64_t hash = SignatureHash(shape);
@@ -261,7 +261,7 @@ __attribute__((constructor)) static void RendererStart(void) {
                                          CFNotificationSuspensionBehaviorDeliverImmediately);
         dispatch_async(dispatch_get_main_queue(), ^{
             CPRPost(CPR_LOADED);
-            WriteStatus(Write(@"LOADED",@"version=0.0.5 diagnostic-only=1 process=CarPlayTemplateUIHost"));
+            WriteStatus(Write(@"LOADED",@"version=0.0.6 diagnostic-only=1 process=CarPlayTemplateUIHost"));
             StartTimer();
             Snapshot(@"launch",YES);
         });

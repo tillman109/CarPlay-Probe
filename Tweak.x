@@ -1,4 +1,4 @@
-// SpotifyCarPlayProbe 0.0.5 — diagnostic-only, iOS 16+.
+// SpotifyCarPlayProbe 0.0.6 — diagnostic-only, iOS 16+.
 // All original availability answers, template arguments and completion handlers
 // are preserved. No feature flags, layouts, vehicle limits or OS versions change.
 // New log: <Spotify data container>/tmp/carplay_probe_v5.log
@@ -24,7 +24,7 @@
 typedef void (^ProbeCompletion)(BOOL, NSError *);
 
 #define IOS_PLATFORM 2u
-#define PROBE_VERSION @"0.0.5"
+#define PROBE_VERSION @"0.0.6"
 #define MAX_UNIQUE_GATES 1500u
 #define MAX_LOG_EVENTS 2500u
 
